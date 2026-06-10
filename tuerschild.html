@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Türschild</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    font-family: -apple-system, system-ui, sans-serif;
+    margin: 0; padding: 16px;
+    background: #1a1a1a; color: #f4f1e8;
+    max-width: 480px; margin: 0 auto;
+    min-height: 100vh;
+  }
+  h1 { font-size: 22px; margin: 8px 0 4px; }
+  .sub { font-size: 13px; opacity: 0.6; margin-bottom: 16px; }
+
+  .conn {
+    display: flex; align-items: center; gap: 8px;
+    padding: 10px 14px; border-radius: 10px;
+    background: #2a2a2a; margin-bottom: 16px; font-size: 14px;
+  }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: #888; }
+  .dot.on { background: #3ad05a; }
+  .dot.off { background: #d33; }
+
+  button {
+    width: 100%; border: none; border-radius: 12px;
+    padding: 18px; font-size: 18px; font-weight: 700;
+    margin-bottom: 10px; cursor: pointer;
+    font-family: inherit; transition: transform 0.05s;
+  }
+  button:active { transform: scale(0.98); }
+
+  .btn-connect { background: #3a6df0; color: white; }
+  .status-grid { display: grid; gap: 10px; margin-top: 8px; }
+
+  .s-open    { background: #f4f1e8; color: #000; }
+  .s-dnd     { background: #d32020; color: #fff; }
+  .s-brb     { background: #e8a020; color: #000; }
+  .s-meeting { background: #2a2a2a; color: #fff; border: 2px solid #d32020; }
+
+  .time-row {
+    display: flex; align-items: center; gap: 10px;
+    margin: 14px 0; padding: 12px 14px;
+    background: #2a2a2a; border-radius: 10px;
+  }
+  .time-row label { font-size: 14px; flex: 1; }
+  input[type=time] {
+    font-size: 18px; padding: 8px 10px; border-radius: 8px;
+    border: none; background: #f4f1e8; color: #000;
+    font-family: inherit;
+  }
+  .toggle {
+    width: 52px; height: 30px; border-radius: 15px; background: #555;
+    position: relative; transition: background 0.2s; flex: none;
+  }
+  .toggle.on { background: #3ad05a; }
+  .toggle::after {
+    content: ''; position: absolute; width: 24px; height: 24px;
+    border-radius: 50%; background: white; top: 3px; left: 3px;
+    transition: left 0.2s;
+  }
+  .toggle.on::after { left: 25px; }
+
+  .log {
+    margin-top: 18px; font-size: 12px; opacity: 0.5;
+    font-family: ui-monospace, monospace; white-space: pre-wrap;
+    min-height: 40px;
+  }
+  .hint {
+    font-size: 12px; opacity: 0.5; margin-top: 20px; line-height: 1.5;
+  }
+  .disabled { opacity: 0.4; pointer-events: none; }
+</style>
+</head>
+<body>
+  <h1>🚪 Türschild</h1>
+  <div class="sub">Steuerung via Bluetooth · <strong>Version 2 (acceptAllDevices)</strong></div>
+
+  <div class="conn">
+    <div class="dot" id="dot"></div>
+    <span id="connText">Nicht verbunden</span>
+  </div>
+
+  <button class="btn-connect" id="connectBtn">Mit Display verbinden</button>
+
+  <div class="time-row">
+    <label>Zeitangabe „bis …" anzeigen</label>
+    <div class="toggle" id="timeToggle"></div>
+  </div>
+  <div class="time-row" id="timeInputRow" style="display:none;">
+    <label>bis</label>
+    <input type="time" id="untilTime" value="14:30">
+  </div>
+
+  <div class="status-grid" id="statusGrid">
+    <button class="s-open"    data-status="open">✓  HEREIN</button>
+    <button class="s-dnd"     data-status="dnd">⊘  BITTE NICHT STÖREN</button>
+    <button class="s-brb"     data-status="brb">⏱  GLEICH ZURÜCK</button>
+    <button class="s-meeting" data-status="meeting">🎧  MEETING / CALL</button>
+  </div>
+
+  <div class="log" id="log"></div>
+
+  <div class="hint">
+    Tipp: Diese Seite über „Zum Home-Bildschirm" speichern, dann startet sie wie eine App.
+    Web Bluetooth funktioniert auf Android (Chrome) und am Desktop. Auf iPhone braucht es
+    den Browser „Bluefy" (App Store), da Safari kein Web Bluetooth unterstützt.
+  </div>
+
+<script>
+  // === muss mit dem ESP32-Sketch übereinstimmen ===
+  const SERVICE_UUID = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+  const CHAR_UUID    = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+
+  let device = null, characteristic = null;
+
+  const dot = document.getElementById('dot');
+  const connText = document.getElementById('connText');
+  const connectBtn = document.getElementById('connectBtn');
+  const grid = document.getElementById('statusGrid');
+  const log = document.getElementById('log');
+  const timeToggle = document.getElementById('timeToggle');
+  const timeInputRow = document.getElementById('timeInputRow');
+  const untilTime = document.getElementById('untilTime');
+
+  let showTime = false;
+
+  function logMsg(m) {
+    const t = new Date().toLocaleTimeString('de-DE');
+    log.textContent = `[${t}] ${m}\n` + log.textContent;
+  }
+
+  function setConnected(on) {
+    dot.className = 'dot ' + (on ? 'on' : 'off');
+    connText.textContent = on ? `Verbunden: ${device?.name || 'Display'}` : 'Nicht verbunden';
+    connectBtn.textContent = on ? 'Trennen' : 'Mit Display verbinden';
+    grid.className = 'status-grid' + (on ? '' : ' disabled');
+  }
+
+  timeToggle.addEventListener('click', () => {
+    showTime = !showTime;
+    timeToggle.className = 'toggle' + (showTime ? ' on' : '');
+    timeInputRow.style.display = showTime ? 'flex' : 'none';
+  });
+
+  connectBtn.addEventListener('click', async () => {
+    console.log('Button geklickt');
+    logMsg('Button geklickt…');
+
+    if (device && device.gatt && device.gatt.connected) {
+      device.gatt.disconnect();
+      return;
+    }
+    if (!navigator.bluetooth) {
+      logMsg('navigator.bluetooth nicht verfügbar.');
+      console.error('navigator.bluetooth ist undefined');
+      return;
+    }
+    try {
+      logMsg('Öffne Geräteauswahl…');
+      console.log('rufe requestDevice auf');
+      device = await navigator.bluetooth.requestDevice({
+        acceptAllDevices: true,
+        optionalServices: [SERVICE_UUID]
+      });
+      console.log('Gerät gewählt:', device.name, device.id);
+      logMsg('Gewählt: ' + (device.name || 'unbenannt'));
+
+      device.addEventListener('gattserverdisconnected', () => {
+        setConnected(false);
+        logMsg('Verbindung getrennt.');
+      });
+
+      logMsg('Verbinde GATT…');
+      const server = await device.gatt.connect();
+      logMsg('Suche Service…');
+      const service = await server.getPrimaryService(SERVICE_UUID);
+      logMsg('Suche Characteristic…');
+      characteristic = await service.getCharacteristic(CHAR_UUID);
+      setConnected(true);
+      logMsg('Verbunden ✓');
+    } catch (e) {
+      console.error('BLE-Fehler:', e);
+      logMsg('Fehler [' + e.name + ']: ' + e.message);
+    }
+  });
+
+  grid.addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('button');
+    if (!btn || !characteristic) return;
+    const status = btn.dataset.status;
+    // Protokoll: "status|HH:MM"  (Zeit leer wenn aus)
+    const time = showTime ? untilTime.value : '';
+    const payload = `${status}|${time}`;
+    try {
+      const enc = new TextEncoder();
+      await characteristic.writeValue(enc.encode(payload));
+      logMsg(`Gesendet: ${payload}`);
+    } catch (e) {
+      logMsg('Sendefehler: ' + e.message);
+    }
+  });
+
+  setConnected(false);
+</script>
+</body>
+</html>
